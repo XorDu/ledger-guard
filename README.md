@@ -1,0 +1,27 @@
+# ledger-guard
+
+Motor de contabilidad de doble entrada inmutable en Python y PostgreSQL con idempotencia y cadena de hashes SHA-256.
+
+## Principios
+
+- Montos expresados únicamente en unidades menores enteras (`int` / `BIGINT`), rechazando `float`, `bool` y valores no positivos.
+- Balance estricto de doble entrada (`DEBIT == CREDIT`) con al menos dos apuntes por asiento.
+- Registro append-only con encadenamiento criptográfico SHA-256 desde el hash génesis (`"0" * 64`).
+
+Ver [ADR 0001](docs/adr/0001-double-entry-and-hash-chain.md) para los detalles de diseño.
+
+## Hoja de ruta
+
+- **Hito 1 (en curso)**: Modelo de dominio puro, cadena SHA-256, esquema inicial PostgreSQL 16 con triggers append-only y CI.
+- **Hito 2**: Repositorio PostgreSQL con idempotencia y bloqueo `SELECT ... FOR UPDATE`.
+- **Hito 3**: Pruebas de doble gasto concurrente bajo aislamiento en PostgreSQL.
+- **Hito 4**: API FastAPI para cuentas, asientos, balance de comprobación y auditoría de cadena.
+
+## Pruebas locales
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -v
+```
