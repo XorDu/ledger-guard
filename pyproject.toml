@@ -20,6 +20,9 @@ dev = [
   "ruff>=0.6",
 ]
 
+[tool.setuptools.packages.find]
+include = ["ledger_guard*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
