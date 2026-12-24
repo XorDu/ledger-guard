@@ -1,5 +1,7 @@
 # ledger-guard
 
+[![CI](https://github.com/XorDu/ledger-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/XorDu/ledger-guard/actions/workflows/ci.yml)
+
 Motor de contabilidad de doble entrada inmutable en Python y PostgreSQL con idempotencia y cadena de hashes SHA-256.
 
 ## Principios
@@ -12,7 +14,7 @@ Ver [ADR 0001](docs/adr/0001-double-entry-and-hash-chain.md) para los detalles d
 
 ## Hoja de ruta
 
-- **Hito 1 (en curso)**: Modelo de dominio puro, cadena SHA-256, esquema inicial PostgreSQL 16 con triggers append-only y CI.
+- **Hito 1 (completado)**: Modelo de dominio puro, cadena SHA-256, esquema inicial PostgreSQL 16 con triggers append-only y CI.
 - **Hito 2**: Repositorio PostgreSQL con idempotencia y bloqueo `SELECT ... FOR UPDATE`.
 - **Hito 3**: Pruebas de doble gasto concurrente bajo aislamiento en PostgreSQL.
 - **Hito 4**: API FastAPI para cuentas, asientos, balance de comprobación y auditoría de cadena.
