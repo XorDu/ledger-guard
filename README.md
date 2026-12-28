@@ -15,8 +15,8 @@ Ver [ADR 0001](docs/adr/0001-double-entry-and-hash-chain.md) para los detalles d
 ## Hoja de ruta
 
 - **Hito 1 (completado)**: Modelo de dominio puro, cadena SHA-256, esquema inicial PostgreSQL 16 con triggers append-only y CI.
-- **Hito 2**: Repositorio PostgreSQL con idempotencia y bloqueo `SELECT ... FOR UPDATE`.
-- **Hito 3**: Pruebas de doble gasto concurrente bajo aislamiento en PostgreSQL.
+- **Hito 2 (completado)**: Repositorio PostgreSQL con idempotencia y bloqueo `SELECT ... FOR UPDATE`.
+- **Hito 3 (completado)**: Pruebas de doble gasto concurrente bajo aislamiento en PostgreSQL.
 - **Hito 4**: API FastAPI para cuentas, asientos, balance de comprobación y auditoría de cadena.
 
 ## Pruebas locales

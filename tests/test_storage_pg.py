@@ -55,7 +55,11 @@ def _seed_accounts(repo: PostgresLedgerRepository) -> None:
 
 def test_apply_migrations_returns_sorted_files_and_is_idempotent(pg_conn) -> None:
     applied = apply_migrations(pg_conn)
-    assert applied == ["001_initial_schema.sql", "002_chain_head.sql"]
+    assert applied == [
+        "001_initial_schema.sql",
+        "002_chain_head.sql",
+        "003_account_overdraft_policy.sql",
+    ]
 
     with pg_conn.cursor() as cur:
         cur.execute("SELECT id, last_sequence_num, last_entry_hash FROM ledger_chain_head")

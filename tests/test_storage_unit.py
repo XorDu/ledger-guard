@@ -16,6 +16,7 @@ from ledger_guard import (
     Direction,
     DuplicateAccountError,
     IdempotencyConflictError,
+    InsufficientFundsError,
     LedgerError,
     PostgresLedgerRepository,
     Posting,
@@ -153,7 +154,7 @@ def test_create_account_normalizes_and_translates_unique_violation() -> None:
     repo = PostgresLedgerRepository(_FakeConn(handler))
     acct = repo.create_account(" 1000-CASH ", " Cash ", AccountType.ASSET, " usd ")
     assert acct == Account("1000-CASH", "Cash", AccountType.ASSET, "USD")
-    assert seen == [("1000-CASH", "Cash", "ASSET", "USD")]
+    assert seen == [("1000-CASH", "Cash", "ASSET", "USD", True)]
 
     raise_dup = True
     with pytest.raises(DuplicateAccountError):
@@ -208,7 +209,7 @@ def test_post_entry_missing_account_and_idempotency_conflict_and_replay() -> Non
         if "FROM ledger_lines" in query and "WHERE entry_sequence" in query:
             return stored_lines
         if "FROM accounts" in query and "ANY(%s)" in query:
-            return [(code,) for code in params[0] if code in accounts]
+            return [(code, "ASSET", True) for code in params[0] if code in accounts]
         return []
 
     repo = PostgresLedgerRepository(_FakeConn(handler))
@@ -254,3 +255,169 @@ def test_post_entry_missing_account_and_idempotency_conflict_and_replay() -> Non
             postings=postings,
             posted_at="2026-12-25T10:00:00Z",
         )
+
+
+def test_get_account_balance_respects_normal_sign_and_missing_account() -> None:
+    balances = {
+        "1000-CASH": ("ASSET", 750),
+        "2000-PAYABLE": ("LIABILITY", -1200),
+    }
+
+    def handler(query: str, params):
+        if "FROM accounts a" in query and "LEFT JOIN ledger_lines" in query:
+            row = balances.get(params[0])
+            return [row] if row is not None else []
+        return []
+
+    repo = PostgresLedgerRepository(_FakeConn(handler))
+    assert repo.get_account_balance("1000-CASH") == 750
+    assert repo.get_account_balance("2000-PAYABLE") == 1200
+    with pytest.raises(AccountNotFoundError, match="9999-MISSING"):
+        repo.get_account_balance("9999-MISSING")
+
+
+def _make_overdraft_fake_handler(accounts, stored_entries, signed_balances, head):
+    def handler(query: str, params):
+        if "FROM ledger_chain_head" in query:
+            return [head[0]]
+        if "FROM journal_entries" in query and "WHERE idempotency_key" in query:
+            entry = stored_entries.get(params[0])
+            return [entry[0]] if entry is not None else []
+        if "FROM ledger_lines" in query and "WHERE entry_sequence" in query:
+            for header, lines in stored_entries.values():
+                if header[0] == params[0]:
+                    return lines
+            return []
+        if "FROM accounts" in query and "ANY(%s)" in query:
+            return [(code, *accounts[code]) for code in params[0] if code in accounts]
+        if "FROM ledger_lines" in query and "GROUP BY account_code" in query:
+            return [
+                (code, signed_balances[code]) for code in params[0] if code in signed_balances
+            ]
+        if "INSERT INTO journal_entries" in query:
+            stored_entries[params[1]] = (
+                (params[0], params[1], params[2], params[3], params[4], params[5]),
+                [],
+            )
+            return []
+        if "INSERT INTO ledger_lines" in query:
+            for header, lines in stored_entries.values():
+                if header[0] == params[0]:
+                    lines.append((params[1], params[2], params[3]))
+            return []
+        if "UPDATE ledger_chain_head" in query:
+            head[0] = (params[0], params[1])
+            return []
+        return []
+
+    return handler
+
+
+def test_post_entry_rejects_overdraft_without_advancing_chain_head() -> None:
+    accounts = {
+        "1000-CASH": ("ASSET", False),
+        "5000-HOSTING": ("EXPENSE", True),
+    }
+    stored_entries: dict = {}
+    head = [(1, "a" * 64)]
+    repo = PostgresLedgerRepository(
+        _FakeConn(_make_overdraft_fake_handler(accounts, stored_entries, {"1000-CASH": 500}, head))
+    )
+
+    with pytest.raises(InsufficientFundsError) as exc_info:
+        repo.post_entry(
+            idempotency_key="tx-overdraft",
+            description="Too large payment",
+            postings=[
+                Posting("5000-HOSTING", Direction.DEBIT, 501),
+                Posting("1000-CASH", Direction.CREDIT, 501),
+            ],
+            posted_at="2026-12-28T10:00:00Z",
+        )
+    assert exc_info.value.account_code == "1000-CASH"
+    assert exc_info.value.available_minor == 500
+    assert exc_info.value.required_minor == 501
+    assert stored_entries == {}
+    assert head == [(1, "a" * 64)]
+
+
+def test_post_entry_allows_zero_balance_and_unrestricted_overdraft() -> None:
+    accounts = {
+        "1000-CASH": ("ASSET", False),
+        "1010-CREDIT-LINE": ("ASSET", True),
+        "5000-HOSTING": ("EXPENSE", True),
+    }
+    stored_entries: dict = {}
+    signed_balances = {"1000-CASH": 500, "1010-CREDIT-LINE": 100}
+    head = [(0, GENESIS_HASH)]
+    queries: list[str] = []
+    base_handler = _make_overdraft_fake_handler(accounts, stored_entries, signed_balances, head)
+
+    def tracking_handler(query: str, params):
+        queries.append(query)
+        return base_handler(query, params)
+
+    repo = PostgresLedgerRepository(_FakeConn(tracking_handler))
+    exact = repo.post_entry(
+        idempotency_key="tx-exact",
+        description="Drain to zero",
+        postings=[
+            Posting("5000-HOSTING", Direction.DEBIT, 500),
+            Posting("1000-CASH", Direction.CREDIT, 500),
+        ],
+        posted_at="2026-12-28T10:00:00Z",
+    )
+    assert exact.sequence_num == 1
+    assert any("GROUP BY account_code" in q for q in queries)
+
+    queries.clear()
+    unrestricted = repo.post_entry(
+        idempotency_key="tx-credit",
+        description="Overdraft allowed",
+        postings=[
+            Posting("5000-HOSTING", Direction.DEBIT, 250),
+            Posting("1010-CREDIT-LINE", Direction.CREDIT, 250),
+        ],
+        posted_at="2026-12-28T10:01:00Z",
+    )
+    assert unrestricted.sequence_num == 2
+    assert not any("GROUP BY account_code" in q for q in queries)
+
+
+def test_idempotent_replay_succeeds_when_restricted_account_is_at_zero() -> None:
+    accounts = {
+        "1000-CASH": ("ASSET", False),
+        "5000-HOSTING": ("EXPENSE", True),
+    }
+    stored_entries = {
+        "tx-exact": (
+            (
+                1,
+                "tx-exact",
+                "Drain to zero",
+                datetime(2026, 12, 28, 10, 0, 0, tzinfo=UTC),
+                GENESIS_HASH,
+                "b" * 64,
+            ),
+            [
+                ("5000-HOSTING", "DEBIT", 500),
+                ("1000-CASH", "CREDIT", 500),
+            ],
+        )
+    }
+    head = [(1, "b" * 64)]
+    repo = PostgresLedgerRepository(
+        _FakeConn(_make_overdraft_fake_handler(accounts, stored_entries, {"1000-CASH": 0}, head))
+    )
+
+    replayed = repo.post_entry(
+        idempotency_key="tx-exact",
+        description="Drain to zero",
+        postings=[
+            Posting("5000-HOSTING", Direction.DEBIT, 500),
+            Posting("1000-CASH", Direction.CREDIT, 500),
+        ],
+        posted_at="2026-12-28T11:00:00Z",
+    )
+    assert replayed.sequence_num == 1
+    assert replayed.entry_hash == "b" * 64
