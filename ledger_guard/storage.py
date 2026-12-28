@@ -21,6 +21,7 @@ from ledger_guard.domain import (
 )
 
 _DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+_DEBIT_NORMAL_TYPES = frozenset({AccountType.ASSET, AccountType.EXPENSE})
 
 
 class AccountNotFoundError(LedgerError):
@@ -35,6 +36,17 @@ class IdempotencyConflictError(LedgerError):
     """Raised when an idempotency key is reused with a different payload."""
 
 
+class InsufficientFundsError(LedgerError):
+    def __init__(self, account_code: str, available_minor: int, required_minor: int) -> None:
+        super().__init__(
+            f"insufficient funds on {account_code}: "
+            f"available={available_minor} required={required_minor}"
+        )
+        self.account_code = account_code
+        self.available_minor = available_minor
+        self.required_minor = required_minor
+
+
 @dataclass(frozen=True, slots=True)
 class Account:
     """Chart-of-accounts entry persisted in PostgreSQL."""
@@ -43,6 +55,7 @@ class Account:
     name: str
     account_type: AccountType
     currency: str
+    allow_overdraft: bool = True
 
 
 def normalize_posted_at(value: datetime | str | None = None) -> str:
@@ -78,6 +91,7 @@ def _validate_account_fields(
     name: str,
     account_type: AccountType,
     currency: str,
+    allow_overdraft: bool = True,
 ) -> Account:
     if not isinstance(code, str) or not code.strip():
         raise LedgerError("account code must be a non-empty string")
@@ -85,6 +99,8 @@ def _validate_account_fields(
         raise LedgerError("account name must be a non-empty string")
     if not isinstance(account_type, AccountType):
         raise LedgerError("account_type must be an AccountType enum value")
+    if type(allow_overdraft) is not bool:
+        raise LedgerError("allow_overdraft must be a bool")
     if not isinstance(currency, str):
         raise LedgerError("currency must be a 3-letter ISO-4217 code")
     normalized_currency = currency.strip().upper()
@@ -99,7 +115,18 @@ def _validate_account_fields(
         name=name.strip(),
         account_type=account_type,
         currency=normalized_currency,
+        allow_overdraft=allow_overdraft,
     )
+
+
+def _normal_balance(account_type: AccountType, debit_minus_credit: int) -> int:
+    return debit_minus_credit if account_type in _DEBIT_NORMAL_TYPES else -debit_minus_credit
+
+
+def _posting_delta(account_type: AccountType, direction: Direction, amount_minor: int) -> int:
+    is_debit = direction is Direction.DEBIT
+    is_debit_normal = account_type in _DEBIT_NORMAL_TYPES
+    return amount_minor if is_debit == is_debit_normal else -amount_minor
 
 
 def apply_migrations(conn: Any, migrations_dir: Path | None = None) -> list[str]:
@@ -121,6 +148,7 @@ def _row_to_account(row: Sequence[Any]) -> Account:
         name=row[1],
         account_type=AccountType(row[2]),
         currency=row[3],
+        allow_overdraft=bool(row[4]),
     )
 
 
@@ -144,22 +172,24 @@ class PostgresLedgerRepository:
         name: str,
         account_type: AccountType,
         currency: str,
+        allow_overdraft: bool = True,
     ) -> Account:
         """Insert a new account into the chart of accounts."""
-        account = _validate_account_fields(code, name, account_type, currency)
+        account = _validate_account_fields(code, name, account_type, currency, allow_overdraft)
         try:
             with self._conn.transaction():
                 with self._conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO accounts (code, name, account_type, currency)
-                        VALUES (%s, %s, %s, %s)
+                        INSERT INTO accounts (code, name, account_type, currency, allow_overdraft)
+                        VALUES (%s, %s, %s, %s, %s)
                         """,
                         (
                             account.code,
                             account.name,
                             account.account_type.value,
                             account.currency,
+                            account.allow_overdraft,
                         ),
                     )
         except Exception as exc:
@@ -173,7 +203,7 @@ class PostgresLedgerRepository:
         with self._conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT code, name, account_type, currency
+                SELECT code, name, account_type, currency, allow_overdraft
                 FROM accounts
                 WHERE code = %s
                 """,
@@ -187,13 +217,36 @@ class PostgresLedgerRepository:
         with self._conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT code, name, account_type, currency
+                SELECT code, name, account_type, currency, allow_overdraft
                 FROM accounts
                 ORDER BY code ASC
                 """
             )
             rows = cur.fetchall()
         return [_row_to_account(row) for row in rows]
+
+    def get_account_balance(self, code: str) -> int:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT a.account_type,
+                       COALESCE(
+                           SUM(CASE WHEN l.direction = 'DEBIT' THEN l.amount_minor
+                                    WHEN l.direction = 'CREDIT' THEN -l.amount_minor
+                                    ELSE 0 END),
+                           0
+                       )
+                FROM accounts a
+                LEFT JOIN ledger_lines l ON l.account_code = a.code
+                WHERE a.code = %s
+                GROUP BY a.code, a.account_type
+                """,
+                (code,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            raise AccountNotFoundError(f"unknown account code: {code}")
+        return _normal_balance(AccountType(row[0]), int(row[1]))
 
     def _fetch_entry_by_key(self, cur: Any, idempotency_key: str) -> JournalEntry | None:
         cur.execute(
@@ -277,18 +330,61 @@ class PostgresLedgerRepository:
                 referenced_codes = sorted({p.account_code for p in frozen_postings})
                 cur.execute(
                     """
-                    SELECT code
+                    SELECT code, account_type, allow_overdraft
                     FROM accounts
                     WHERE code = ANY(%s)
                     """,
                     (referenced_codes,),
                 )
-                found_codes = {row[0] for row in cur.fetchall()}
-                missing_codes = sorted(set(referenced_codes) - found_codes)
+                accounts_by_code = {
+                    row[0]: (AccountType(row[1]), bool(row[2])) for row in cur.fetchall()
+                }
+                missing_codes = sorted(set(referenced_codes) - accounts_by_code.keys())
                 if missing_codes:
                     raise AccountNotFoundError(
                         f"unknown account code(s): {', '.join(missing_codes)}"
                     )
+
+                # Overdraft checks run under the chain-head lock and after idempotency replay
+                # so concurrent spends serialize and retries still succeed at zero balance.
+                restricted_deltas: dict[str, int] = defaultdict(int)
+                for posting in frozen_postings:
+                    account_type, allow_overdraft = accounts_by_code[posting.account_code]
+                    if not allow_overdraft:
+                        restricted_deltas[posting.account_code] += _posting_delta(
+                            account_type,
+                            posting.direction,
+                            posting.amount_minor,
+                        )
+                outflow_codes = sorted(
+                    code for code, delta in restricted_deltas.items() if delta < 0
+                )
+                if outflow_codes:
+                    cur.execute(
+                        """
+                        SELECT account_code,
+                               COALESCE(
+                                   SUM(CASE WHEN direction = 'DEBIT' THEN amount_minor
+                                            ELSE -amount_minor END),
+                                   0
+                               )
+                        FROM ledger_lines
+                        WHERE account_code = ANY(%s)
+                        GROUP BY account_code
+                        """,
+                        (outflow_codes,),
+                    )
+                    signed_balances = {row[0]: int(row[1]) for row in cur.fetchall()}
+                    for code in outflow_codes:
+                        account_type, _ = accounts_by_code[code]
+                        available = _normal_balance(account_type, signed_balances.get(code, 0))
+                        net_delta = restricted_deltas[code]
+                        if available + net_delta < 0:
+                            raise InsufficientFundsError(
+                                account_code=code,
+                                available_minor=available,
+                                required_minor=-net_delta,
+                            )
 
                 entry = build_entry(
                     sequence_num=last_seq + 1,
