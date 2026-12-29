@@ -17,7 +17,15 @@ Ver [ADR 0001](docs/adr/0001-double-entry-and-hash-chain.md) para los detalles d
 - **Hito 1 (completado)**: Modelo de dominio puro, cadena SHA-256, esquema inicial PostgreSQL 16 con triggers append-only y CI.
 - **Hito 2 (completado)**: Repositorio PostgreSQL con idempotencia y bloqueo `SELECT ... FOR UPDATE`.
 - **Hito 3 (completado)**: Pruebas de doble gasto concurrente bajo aislamiento en PostgreSQL.
-- **Hito 4**: API FastAPI para cuentas, asientos, balance de comprobación y auditoría de cadena.
+- **Hito 4 (completado)**: API FastAPI para cuentas, asientos, balance de comprobación y auditoría de cadena.
+
+## API HTTP
+
+```bash
+DATABASE_URL=postgresql://user:pass@localhost:5432/ledger_guard uvicorn ledger_guard.api:app --reload
+```
+
+Endpoints principales: `/health`, `/accounts`, `/accounts/{account_code}`, `/entries`, `/entries/{idempotency_key}`, `/trial-balance` y `/audit/verify-chain`.
 
 ## Pruebas locales
 
