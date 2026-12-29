@@ -58,6 +58,25 @@ class Account:
     allow_overdraft: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class TrialBalanceLine:
+    account_code: str
+    account_name: str
+    account_type: AccountType
+    currency: str
+    debit_total_minor: int
+    credit_total_minor: int
+    balance_minor: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrialBalance:
+    accounts: tuple[TrialBalanceLine, ...]
+    total_debits_minor: int
+    total_credits_minor: int
+    balanced: bool
+
+
 def normalize_posted_at(value: datetime | str | None = None) -> str:
     """Return a canonical UTC ISO-8601 timestamp string with microsecond precision.
 
@@ -247,6 +266,58 @@ class PostgresLedgerRepository:
         if row is None:
             raise AccountNotFoundError(f"unknown account code: {code}")
         return _normal_balance(AccountType(row[0]), int(row[1]))
+
+    def get_trial_balance(self) -> TrialBalance:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT a.code,
+                       a.name,
+                       a.account_type,
+                       a.currency,
+                       COALESCE(
+                           SUM(CASE WHEN l.direction = 'DEBIT' THEN l.amount_minor ELSE 0 END),
+                           0
+                       ),
+                       COALESCE(
+                           SUM(CASE WHEN l.direction = 'CREDIT' THEN l.amount_minor ELSE 0 END),
+                           0
+                       )
+                FROM accounts a
+                LEFT JOIN ledger_lines l ON l.account_code = a.code
+                GROUP BY a.code, a.name, a.account_type, a.currency
+                ORDER BY a.code ASC
+                """
+            )
+            rows = cur.fetchall()
+
+        lines: list[TrialBalanceLine] = []
+        total_debits = 0
+        total_credits = 0
+        for row in rows:
+            account_type = AccountType(row[2])
+            debit_total = int(row[4])
+            credit_total = int(row[5])
+            lines.append(
+                TrialBalanceLine(
+                    account_code=row[0],
+                    account_name=row[1],
+                    account_type=account_type,
+                    currency=row[3],
+                    debit_total_minor=debit_total,
+                    credit_total_minor=credit_total,
+                    balance_minor=_normal_balance(account_type, debit_total - credit_total),
+                )
+            )
+            total_debits += debit_total
+            total_credits += credit_total
+
+        return TrialBalance(
+            accounts=tuple(lines),
+            total_debits_minor=total_debits,
+            total_credits_minor=total_credits,
+            balanced=total_debits == total_credits,
+        )
 
     def _fetch_entry_by_key(self, cur: Any, idempotency_key: str) -> JournalEntry | None:
         cur.execute(

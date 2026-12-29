@@ -21,6 +21,8 @@ from ledger_guard.storage import (
     IdempotencyConflictError,
     InsufficientFundsError,
     PostgresLedgerRepository,
+    TrialBalance,
+    TrialBalanceLine,
     apply_migrations,
     normalize_posted_at,
 )
@@ -40,6 +42,8 @@ __all__ = [
     "LedgerError",
     "Posting",
     "PostgresLedgerRepository",
+    "TrialBalance",
+    "TrialBalanceLine",
     "UnbalancedEntryError",
     "apply_migrations",
     "build_entry",

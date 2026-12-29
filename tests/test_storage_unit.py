@@ -20,6 +20,8 @@ from ledger_guard import (
     LedgerError,
     PostgresLedgerRepository,
     Posting,
+    TrialBalance,
+    TrialBalanceLine,
     UnbalancedEntryError,
     apply_migrations,
     normalize_posted_at,
@@ -421,3 +423,49 @@ def test_idempotent_replay_succeeds_when_restricted_account_is_at_zero() -> None
     )
     assert replayed.sequence_num == 1
     assert replayed.entry_hash == "b" * 64
+
+
+def test_get_trial_balance_empty_ledger() -> None:
+    repo = PostgresLedgerRepository(_FakeConn(lambda _query, _params: []))
+    assert repo.get_trial_balance() == TrialBalance(
+        accounts=(),
+        total_debits_minor=0,
+        total_credits_minor=0,
+        balanced=True,
+    )
+
+
+def test_get_trial_balance_computes_normal_balances_and_totals() -> None:
+    rows = [
+        ("1000-CASH", "Cash", "ASSET", "USD", 10000, 1700),
+        ("2000-TAX-PAYABLE", "Sales Tax Payable", "LIABILITY", "USD", 0, 300),
+        ("3000-EQUITY", "Owner Equity", "EQUITY", "USD", 0, 10000),
+        ("4000-REVENUE", "Revenue", "REVENUE", "USD", 0, 0),
+        ("5000-HOSTING", "Hosting Expense", "EXPENSE", "USD", 2000, 0),
+    ]
+
+    def handler(query: str, _params):
+        if "FROM accounts a" in query and "GROUP BY a.code" in query:
+            return rows
+        return []
+
+    repo = PostgresLedgerRepository(_FakeConn(handler))
+    result = repo.get_trial_balance()
+    assert result == TrialBalance(
+        accounts=(
+            TrialBalanceLine("1000-CASH", "Cash", AccountType.ASSET, "USD", 10000, 1700, 8300),
+            TrialBalanceLine(
+                "2000-TAX-PAYABLE", "Sales Tax Payable", AccountType.LIABILITY, "USD", 0, 300, 300
+            ),
+            TrialBalanceLine(
+                "3000-EQUITY", "Owner Equity", AccountType.EQUITY, "USD", 0, 10000, 10000
+            ),
+            TrialBalanceLine("4000-REVENUE", "Revenue", AccountType.REVENUE, "USD", 0, 0, 0),
+            TrialBalanceLine(
+                "5000-HOSTING", "Hosting Expense", AccountType.EXPENSE, "USD", 2000, 0, 2000
+            ),
+        ),
+        total_debits_minor=12000,
+        total_credits_minor=12000,
+        balanced=True,
+    )
